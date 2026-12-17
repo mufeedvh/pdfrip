@@ -50,7 +50,7 @@ use pdf::backend::Backend;
 use pdf::crypt::{CryptDict, Decoder, Rc4};
 use pdf::enc::{decode, StreamFilter};
 use pdf::object::{Object, ObjectStream, ParseOptions, PlainRef, RcRef, Ref, Resolve};
-use pdf::parser::{parse, parse_indirect_object, Lexer, ParseFlags};
+use pdf::parser::{parse, parse_indirect_object, HexStringLexer, Lexer, ParseFlags, StringLexer};
 use pdf::primitive::{Dictionary, PdfString, Primitive};
 use pdf::xref::{XRef, XRefTable};
 use pdf::PdfError;
@@ -960,8 +960,8 @@ impl SecurityEnvelopeResolver {
         }
     }
 
-    /// Resolves the trailer `/Encrypt` entry and tolerates select non-canonical
-    /// permission encodings emitted by some third-party writers.
+    /// Resolves the trailer `/Encrypt` entry with compatibility handling for
+    /// literal strings and non-canonical permission encodings.
     ///
     /// # Design rationale
     ///
@@ -1034,6 +1034,8 @@ impl SecurityEnvelopeResolver {
         absolute_offset: usize,
         reference: PlainRef,
     ) -> pdf::error::Result<Primitive> {
+        let normalized = normalize_encrypt_literal_string_escapes(object_bytes, true);
+        let object_bytes = normalized.as_deref().unwrap_or(object_bytes);
         let mut lexer = Lexer::with_offset(object_bytes, absolute_offset);
         match parse_indirect_object(&mut lexer, self, None, ParseFlags::ANY) {
             Ok((_, primitive)) => Ok(primitive),
@@ -1063,6 +1065,8 @@ impl SecurityEnvelopeResolver {
         object_bytes: &[u8],
         reference: PlainRef,
     ) -> pdf::error::Result<Primitive> {
+        let normalized = normalize_encrypt_literal_string_escapes(object_bytes, false);
+        let object_bytes = normalized.as_deref().unwrap_or(object_bytes);
         match parse(object_bytes, self, ParseFlags::ANY) {
             Ok(primitive) => Ok(primitive),
             Err(error) => {
@@ -1204,6 +1208,74 @@ impl Resolve for SecurityEnvelopeResolver {
     ) -> pdf::error::Result<Arc<[u8]>> {
         self.read_stream_data(id, range, filters)
     }
+}
+
+/// Applies PDF 32000-1 §7.3.4.2 before parsing the encryption dictionary.
+/// The `pdf` 0.9 lexer inserts a NUL for an unrecognized escape. PDF literal
+/// strings instead discard that backslash and keep the following byte.
+fn normalize_encrypt_literal_string_escapes(source: &[u8], indirect: bool) -> Option<Vec<u8>> {
+    let mut lexer = Lexer::new(source);
+    if indirect {
+        lexer.next().ok()?;
+        lexer.next().ok()?;
+        lexer.next_expect("obj").ok()?;
+    }
+    lexer.next_expect("<<").ok()?;
+
+    let mut depth = 1;
+    let mut normalized = Vec::new();
+    let mut copied_through = 0;
+    while depth != 0 {
+        match lexer.next().ok()?.as_slice() {
+            b"<<" => depth += 1,
+            b">>" => depth -= 1,
+            b"<" => {
+                let mut hex = HexStringLexer::new(lexer.get_remaining_slice());
+                hex.iter().try_for_each(|byte| byte.map(drop)).ok()?;
+                lexer.offset_pos(hex.get_offset());
+            }
+            b"(" => {
+                let start = lexer.get_pos();
+                let mut literal = StringLexer::new(lexer.get_remaining_slice());
+                literal.iter().try_for_each(|byte| byte.map(drop)).ok()?;
+                lexer.offset_pos(literal.get_offset());
+
+                let mut bytes = source[start..lexer.get_pos() - 1]
+                    .iter()
+                    .copied()
+                    .enumerate();
+                while let Some((offset, _)) = bytes.find(|&(_, byte)| byte == b'\\') {
+                    let (_, escaped) = bytes.next()?;
+                    if !matches!(
+                        escaped,
+                        b'n' | b'r'
+                            | b't'
+                            | b'b'
+                            | b'f'
+                            | b'('
+                            | b')'
+                            | b'\\'
+                            | b'\r'
+                            | b'\n'
+                            | b'0'..=b'7'
+                    ) {
+                        let backslash = start + offset;
+                        normalized.extend_from_slice(&source[copied_through..backslash]);
+                        copied_through = backslash + 1;
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+    if copied_through == 0 {
+        return None;
+    }
+    if indirect {
+        lexer.next_expect("endobj").ok()?;
+    }
+    normalized.extend_from_slice(&source[copied_through..lexer.get_pos()]);
+    Some(normalized)
 }
 
 /// Rewrites a non-canonical unsigned Standard Security Handler `/P` integer
