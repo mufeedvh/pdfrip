@@ -341,6 +341,53 @@ fn accepts_aes256_fixture_with_zero_padded_literal_verifier_fields() -> anyhow::
     Ok(())
 }
 
+#[test]
+fn accepts_aes256_literal_strings_with_redundant_backslashes() -> anyhow::Result<()> {
+    let mut pdf = include_bytes!("fixtures/r6-aes256.pdf").to_vec();
+    for key in ["O", "U", "OE", "UE", "Perms"] {
+        let marker = format!("/{key} <");
+        let start = pdf
+            .windows(marker.len())
+            .position(|window| window == marker.as_bytes())
+            .expect("fixture field should be a hexadecimal string")
+            + marker.len()
+            - 1;
+        let end = start + pdf[start..].iter().position(|&byte| byte == b'>').unwrap();
+        let decoded = decode_hex(std::str::from_utf8(&pdf[start + 1..end])?);
+        let mut literal = vec![b'('];
+        for byte in decoded {
+            match byte {
+                b'\r' => literal.extend_from_slice(b"\\r"),
+                b'(' | b')' | b'\\' | 0x80..=0xff => literal.extend_from_slice(&[b'\\', byte]),
+                _ => literal.push(byte),
+            }
+        }
+        literal.push(b')');
+        // Keep the original xref offsets valid.
+        assert!(literal.len() <= end + 1 - start);
+        literal.resize(end + 1 - start, b' ');
+        pdf[start..=end].copy_from_slice(&literal);
+    }
+
+    let path = temp_path("r6-redundant-backslashes", "pdf");
+    fs::write(&path, pdf)?;
+    let result = PDFCracker::from_file(path.to_str().unwrap());
+    fs::remove_file(&path)?;
+
+    let cracker = result?;
+    assert_eq!(cracker.revision(), 6);
+    assert_eq!(
+        cracker.classify_password(b"user-r6")?,
+        Some(PasswordKind::User)
+    );
+    assert_eq!(
+        cracker.classify_password(b"owner-r6")?,
+        Some(PasswordKind::Owner)
+    );
+    assert_eq!(cracker.classify_password(b"definitely-wrong")?, None);
+    Ok(())
+}
+
 fn expected_qpdf_method(variant: &str) -> &'static str {
     match variant {
         "rc4-r2" | "rc4-r3" | "rc4-r4" => "RC4",
